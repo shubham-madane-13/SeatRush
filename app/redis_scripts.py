@@ -1,23 +1,33 @@
 """Lua scripts. Redis runs each script as ONE indivisible step, which is how we
 get multi-key atomicity (the 'concurrency control' heart of the project)."""
 
-# KEYS[1]=seat:<id>  KEYS[2]=userhold:<user>   ARGV: user, ttl, seat_id
-# One hold per user. SET NX = "only set if it does not exist", so exactly one
-# user can ever win a given seat.
+# KEYS[1]=userhold:<user>  KEYS[2..n]=seat:<show>:<id>
+# ARGV: user, ttl, hold value ("show|A1,A2,...")
+# ALL-OR-NOTHING: either every seat is claimed for this user or none is, so two
+# people fighting over overlapping groups can never each end up with half.
+# SET NX / EXISTS inside one script = exactly one claimant per seat.
 HOLD = """
-if redis.call('EXISTS', KEYS[2]) == 1 then return 'ALREADY_HOLDING' end
-if not redis.call('SET', KEYS[1], ARGV[1], 'NX', 'EX', ARGV[2]) then return 'TAKEN' end
-redis.call('SET', KEYS[2], ARGV[3], 'EX', ARGV[2])
+if redis.call('EXISTS', KEYS[1]) == 1 then return 'ALREADY_HOLDING' end
+for i = 2, #KEYS do
+  if redis.call('EXISTS', KEYS[i]) == 1 then return 'TAKEN' end
+end
+for i = 2, #KEYS do
+  redis.call('SET', KEYS[i], ARGV[1], 'EX', ARGV[2])
+end
+redis.call('SET', KEYS[1], ARGV[3], 'EX', ARGV[2])
 return 'OK'
 """
 
 # Compare-and-delete: only the owner may release, so a late/expired client can
-# never delete somebody else's hold.   ARGV: user, seat_id
+# never delete somebody else's hold. Returns how many seat keys it released.
+# KEYS as above; ARGV: user, hold value
 RELEASE = """
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-redis.call('DEL', KEYS[1])
-if redis.call('GET', KEYS[2]) == ARGV[2] then redis.call('DEL', KEYS[2]) end
-return 1
+local n = 0
+for i = 2, #KEYS do
+  if redis.call('GET', KEYS[i]) == ARGV[1] then redis.call('DEL', KEYS[i]); n = n + 1 end
+end
+if redis.call('GET', KEYS[1]) == ARGV[2] then redis.call('DEL', KEYS[1]) end
+return n
 """
 
 # KEYS[1]=queue:waiting (zset, score=ticket) KEYS[2]=queue:seq KEYS[3]=admitted:<user>

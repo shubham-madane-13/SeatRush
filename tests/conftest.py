@@ -2,11 +2,9 @@ import os
 
 import pytest
 
-# Small, fast event for tests. Must be set before the app reads settings.
-os.environ.update(SEATRUSH_ADMIN="1", SEATRUSH_ROWS="2", SEATRUSH_SEATS_PER_ROW="5",
-                  RATE_LIMIT_PER_SECOND="5", ADMIT_BATCH="3", ADMIT_INTERVAL_SECONDS="0.2",
-                  HOLD_TTL_SECONDS="2")
-
+# Fast settings. Must be set before the app reads them.
+os.environ.update(SEATRUSH_ADMIN="1", RATE_LIMIT_PER_SECOND="5", ADMIT_BATCH="3",
+                  ADMIT_INTERVAL_SECONDS="0.2", HOLD_TTL_SECONDS="2", SMTP_HOST="")
 # Tests get their own PostgreSQL database + Redis DB so they never touch dev data.
 os.environ.setdefault("DATABASE_URL", "postgresql://seatrush:seatrush@localhost:5432/seatrush_test")
 os.environ.setdefault("REDIS_URL", "redis://localhost:6379/15")
@@ -17,6 +15,9 @@ import redis.asyncio as aioredis  # noqa: E402
 from asgi_lifespan import LifespanManager  # noqa: E402
 
 from app.config import get_settings  # noqa: E402
+
+SHOW = "galaxy-rush-1"
+SHOW2 = "galaxy-rush-2"
 
 
 @pytest.fixture
@@ -35,6 +36,7 @@ async def _services_up() -> bool:
             await admin.close()
         r = aioredis.from_url(s.redis_url)
         await r.ping()
+        await r.flushdb()  # the test Redis DB is ours alone
         await r.aclose()
         return True
     except Exception:
@@ -43,7 +45,7 @@ async def _services_up() -> bool:
 
 @pytest.fixture
 def make_client(monkeypatch):
-    """make_client(mode) -> async context manager yielding an httpx client on a fresh app."""
+    """make_client(mode, **env) -> async context manager yielding an httpx client on a fresh app."""
     import contextlib
 
     @contextlib.asynccontextmanager
@@ -57,9 +59,24 @@ def make_client(monkeypatch):
         async with LifespanManager(app):
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://t") as c:
                 assert (await c.post("/admin/reset")).status_code == 200
+                await app.state.pool.execute("TRUNCATE users RESTART IDENTITY")  # each test starts with no accounts
                 yield c
     return _make
 
 
-def H(user):
-    return {"X-User-Id": user}
+async def make_users(c, n: int) -> list[dict]:
+    """n logged-in users as ready-to-use Authorization headers."""
+    tokens = (await c.post("/admin/sessions", json={"count": n})).json()["tokens"]
+    return [{"Authorization": f"Bearer {t}"} for t in tokens]
+
+
+async def hold(c, user, seats, show=SHOW):
+    return await c.post("/hold", json={"show_id": show, "seat_ids": seats}, headers=user)
+
+
+async def confirm(c, user, seats, show=SHOW):
+    return await c.post("/confirm", json={"show_id": show, "seat_ids": seats}, headers=user)
+
+
+async def release(c, user, seats, show=SHOW):
+    return await c.post("/release", json={"show_id": show, "seat_ids": seats}, headers=user)

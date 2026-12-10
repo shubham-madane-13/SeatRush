@@ -1,6 +1,6 @@
 # SeatRush design doc
 
-**Problem.** 10,000 people want 500 seats, all at once. Requirements: never sell a seat twice,
+**Problem.** 10,000 people want a few hundred seats, all at once. Requirements: never sell a seat twice,
 hold a seat for 2 minutes while the user pays, free it if they don't, and be fair about who gets in.
 
 ## Components and why each exists
@@ -15,10 +15,17 @@ hold a seat for 2 minutes while the user pays, free it if they don't, and be fai
 
 ## How a seat is never sold twice (two independent locks)
 
-1. **Claim (Redis, atomic).** `SET NX` succeeds for exactly one user. A Lua script also enforces
-   "one hold per user" in the same indivisible step.
-2. **Commit (PostgreSQL, atomic).** `UPDATE seats SET status='booked' WHERE id=… AND status='available'`:
-   0 rows updated ⇒ you lost. Backed by `UNIQUE(bookings.seat_id)`.
+A purchase is a **group of 1-10 seats, side by side in one row, not split by an aisle** (validated on the
+server, not just in the browser).
+
+1. **Claim (Redis, atomic, all-or-nothing).** One Lua script checks *every* seat key, and only if all are
+   free sets them all (`seat:<show>:<id>` = user, 2-minute expiry) and records the user's single active hold.
+   Redis runs a script as one step, so two people with overlapping groups can never each get half
+   (`test_hold_is_all_or_nothing`).
+2. **Commit (PostgreSQL, atomic).** In one transaction:
+   `UPDATE seats SET status='booked' WHERE show_id=… AND id = ANY(…) AND status='available'`. If fewer rows
+   change than seats requested, the whole transaction rolls back and the buyer loses. Backed by
+   `UNIQUE(show_id, seat_id)` on bookings.
 
 Redis makes the common case fast; the database makes the worst case safe. Either layer alone would
 be enough in the happy path, but together they survive: holds expiring mid-confirm, Redis restarts,
@@ -32,6 +39,25 @@ Two subtle races handled on purpose:
 * **Confirm deletes the Redis key**, so a late `SET NX` could "hold" an already-sold seat. `/hold` re-checks
   the DB after claiming and backs out (compare-and-delete) if the seat is booked.
 * **Release is compare-and-delete**, so an expired client can never delete someone else's hold.
+
+## Accounts
+
+Sign-up is three steps, each guarded by a short-lived Redis record:
+
+| Step | What is stored | Protections |
+|---|---|---|
+| 1. name + email | `signup:<email>` = names + **HMAC of the OTP** (never the OTP itself), 10 min | OTP from `secrets.randbelow` (CSPRNG), always 6 digits; 30 s resend cooldown |
+| 2. OTP | `setpw:<token>` (random, one-time, 15 min) | max 5 wrong tries then the code is dead; constant-time compare; a code works once |
+| 3. password ×2 | row in `users` | ≥8 chars, a letter and a number; must match; hashed with **scrypt** + random salt (stdlib) |
+
+Login uses the same generic error for "no such email" and "wrong password" and does equal work for both
+(dummy hash), and locks an email after 5 failures for 15 minutes. A session is a random token in Redis,
+sent as an **HttpOnly, SameSite=Lax cookie** (scripts may use `Authorization: Bearer`). The rate limiter and the
+waiting room are keyed by *session*, not a client-supplied header, so identity can't be spoofed.
+
+Trade-offs: sign-up reveals whether an email is already registered (needed for a helpful message; a
+production system might email instead). There is no password reset or "log out everywhere" yet. The OTP is
+emailed in plaintext over whatever SMTP you configure - use TLS (the mailer does STARTTLS/SSL).
 
 ## Trade-offs
 
@@ -48,7 +74,9 @@ Two subtle races handled on purpose:
   seat map for ~1 s (stale reads are harmless because `/hold` is the authority).
 * **Redis TTL vs. wall-clock.** The user sees a 2-minute countdown computed from the response; the server's
   clock is Redis's. A confirm in the last milliseconds can be rejected (HTTP 410) – acceptable and safe.
-* **One hold per user** keeps a single buyer from sweeping the room while others wait.
+* **One hold per user** (of up to 10 seats) keeps a single buyer from sweeping the room while others wait.
+* **Each show has its own inventory** (`seats` is keyed by `(show_id, seat)`), so selling out the 10:05 show
+  never affects the 1:15 show. The waiting room is global, which is simple but means one queue for all shows.
 
 ## Scaling out
 
@@ -58,11 +86,12 @@ a single Lua script, so a crash can't lose people between "left the queue" and "
 
 ## Evidence
 
-`scripts/run_loadtest.sh {naive|atomic|full}` – 1,000 users, 500 seats:
+`scripts/run_loadtest.sh {naive|atomic|full}` – 1,000 logged-in users, 243 seats (one show):
 
 * naive: double bookings (the bug is real, caused by check-then-write across an `await`).
-* atomic / full: exactly 500 bookings, 0 duplicates; queue admitted strictly in ticket order.
+* atomic / full: exactly 243 seats booked, 0 duplicates; queue admitted strictly in ticket order.
+* `--group-max 4`: users buy adjacent groups; the receipts users were given always equal what PostgreSQL holds.
 
 ## Out of scope
 
-Real payments, accounts, multiple events, fancy UI.
+Real payments, password reset, per-show waiting rooms, admin UI for creating events.

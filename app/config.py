@@ -3,8 +3,8 @@ import os
 from dataclasses import dataclass, field
 
 
-# Each setting is read from the environment when Settings() is *built* (not at
-# import time), so tests and scripts can change the environment first.
+# Each setting is read when Settings() is *built* (not at import time), so
+# tests and scripts can change the environment first.
 def _env(name: str, default: str):
     return field(default_factory=lambda: os.environ.get(name, default))
 
@@ -17,33 +17,49 @@ def _float(name: str, default: float):
     return field(default_factory=lambda: float(os.environ.get(name, default)))
 
 
+def _flag(name: str, default: str = "0"):
+    return field(default_factory=lambda: os.environ.get(name, default) == "1")
+
+
 @dataclass(frozen=True)
 class Settings:
-    # naive  = Week 1: check-then-write, no protection (double-books on purpose)
-    # atomic = Week 2: Redis SET NX holds + conditional DB update
-    # full   = Week 3: atomic + rate limiter + waiting queue
+    # naive  = check-then-write, no protection (double-books on purpose)
+    # atomic = Redis all-or-nothing holds + conditional DB update
+    # full   = atomic + rate limiter + waiting queue
     mode: str = _env("SEATRUSH_MODE", "full")
 
     database_url: str = _env("DATABASE_URL", "postgresql://seatrush:seatrush@localhost:5432/seatrush")
     redis_url: str = _env("REDIS_URL", "redis://localhost:6379/0")
 
-    # Event: rows A.. x seats_per_row  (default 20 x 25 = 500 seats)
-    rows: int = _int("SEATRUSH_ROWS", 20)
-    seats_per_row: int = _int("SEATRUSH_SEATS_PER_ROW", 25)
-
     hold_ttl_seconds: int = _int("HOLD_TTL_SECONDS", 120)
-
     rate_limit_per_second: int = _int("RATE_LIMIT_PER_SECOND", 5)
 
     admit_batch: int = _int("ADMIT_BATCH", 100)
     admit_interval_seconds: float = _float("ADMIT_INTERVAL_SECONDS", 1.0)
     admit_ttl_seconds: int = _int("ADMIT_TTL_SECONDS", 300)
 
-    # Naive mode only: artificial latency between "check" and "write" that
-    # stands in for validation/pricing work, widening the race window.
+    # Naive mode only: artificial latency between "check" and "write".
     naive_delay_ms: int = _int("NAIVE_DELAY_MS", 5)
 
-    admin_enabled: bool = field(default_factory=lambda: os.environ.get("SEATRUSH_ADMIN", "0") == "1")
+    admin_enabled: bool = _flag("SEATRUSH_ADMIN")
+
+    # --- accounts -----------------------------------------------------------
+    secret: str = _env("SEATRUSH_SECRET", "dev-secret-change-me")  # keys the OTP hash
+    otp_ttl_seconds: int = _int("OTP_TTL_SECONDS", 600)
+    otp_max_attempts: int = _int("OTP_MAX_ATTEMPTS", 5)
+    otp_resend_cooldown_seconds: int = _int("OTP_RESEND_COOLDOWN_SECONDS", 30)
+    setpw_ttl_seconds: int = _int("SETPW_TTL_SECONDS", 900)
+    session_ttl_seconds: int = _int("SESSION_TTL_SECONDS", 7 * 24 * 3600)
+    login_max_failures: int = _int("LOGIN_MAX_FAILURES", 5)
+    login_lock_seconds: int = _int("LOGIN_LOCK_SECONDS", 900)
+    cookie_secure: bool = _flag("SEATRUSH_COOKIE_SECURE")  # set to 1 behind HTTPS
+
+    # --- outgoing email: leave SMTP_HOST empty to print OTPs to the server console
+    smtp_host: str = _env("SMTP_HOST", "")
+    smtp_port: int = _int("SMTP_PORT", 587)
+    smtp_user: str = _env("SMTP_USER", "")
+    smtp_password: str = _env("SMTP_PASSWORD", "")
+    smtp_from: str = _env("SMTP_FROM", "SeatRush <no-reply@seatrush.local>")
 
     @property
     def atomic_holds(self) -> bool:

@@ -1,67 +1,95 @@
 # SeatRush
 
-A fair ticket-booking system for one event with limited seats. Built to learn (and *prove*)
-the core system-design ideas: atomic claiming, hold-with-timeout, rate limiting and a
-virtual waiting room.
+A fair ticket-booking web app: accounts with email OTP, 3 events, a cinema-style seat map
+(pick up to 10 seats side by side), 2-minute seat holds, a waiting room and rate limiting.
+Built to learn (and *prove*) the core system-design ideas: atomic claiming, hold-with-timeout,
+rate limiting and a virtual waiting room.
 
 ```
-Users → Rate limiter → Waiting queue → API server ─┬─ Redis      (seat holds, 2-min timer)
-                                                   └─ PostgreSQL (bookings, source of truth)
+Users → Rate limiter → Waiting queue → API server ─┬─ Redis      (sessions, OTPs, seat holds, queue)
+                                                   └─ PostgreSQL (users, bookings = source of truth)
 ```
 
-## Quick start
+## What a user sees
+
+1. **Log in** - or **Create account**: first name, last name, email → a random **6-digit OTP is emailed** →
+   enter it → **set a password** (typed twice) → you're logged in.
+2. **Home** - 3 hard-coded events (a movie, a concert, a comedy show).
+3. **Pick a show time and seats** - same layout as a cinema seat map: price tiers, rows, aisles, wheelchair spaces.
+   Select **up to 10 seats, side by side in one row** (not across an aisle).
+4. **Book tickets** → seats are held for **2 minutes** → **Pay** (demo payment) → ticket + *My bookings*.
+
+## Run it
+
+You need Python 3.11+, PostgreSQL and Redis (Docker is the easiest way to get the last two).
+
+**Windows (PowerShell) or any OS with Docker:**
+```powershell
+docker compose up -d                                   # PostgreSQL + Redis
+python -m venv .venv
+.venv\Scripts\python -m pip install -r requirements.txt     # macOS/Linux: .venv/bin/python
+.venv\Scripts\python -m uvicorn app.main:app --port 8000
+```
+**Linux without Docker:** `scripts/services.sh start` starts a local PostgreSQL + Redis instead.
+
+Open <http://localhost:8000>.
+
+### Email / OTP
+With no mail server configured (the default) the OTP email is **printed in the terminal running the server** -
+look for `=== EMAIL (console mode) ... your SeatRush OTP is 123456 ===`. To send real emails set SMTP variables, e.g. Gmail
+(needs 2-step verification + an [app password](https://myaccount.google.com/apppasswords)):
+```powershell
+$env:SMTP_HOST="smtp.gmail.com"; $env:SMTP_PORT="587"
+$env:SMTP_USER="you@gmail.com";  $env:SMTP_PASSWORD="your-app-password"
+$env:SMTP_FROM="SeatRush <you@gmail.com>"
+$env:SEATRUSH_SECRET="any-long-random-string"
+```
+Never commit these; keep them in your shell or a private `.env`.
+
+## The proof: 1,000 users, 243 seats
+
+`SEATRUSH_MODE` switches between three build stages. The load test creates 1,000 logged-in users,
+starts them fighting over one show, then asks PostgreSQL what happened.
 
 ```bash
-python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
-scripts/services.sh start          # local PostgreSQL + Redis (or: docker compose up -d)
-SEATRUSH_ADMIN=1 .venv/bin/uvicorn app.main:app --port 8000
+scripts/run_loadtest.sh naive    # watch it break  -> double-booked seats
+scripts/run_loadtest.sh atomic   # Redis holds     -> exactly 243, zero duplicates
+scripts/run_loadtest.sh full     # + rate limit + queue (+ fairness check)
+scripts/run_loadtest.sh full --group-max 4    # users buy groups of 1-4 adjacent seats
 ```
 
-Open <http://localhost:8000> for the web page, or use the API:
-
-| Endpoint | What it does |
-|---|---|
-| `GET /seats` | all seats: `available` / `held` / `booked` |
-| `POST /queue/join`, `GET /queue/status` | waiting room (ticket, position, admitted?) |
-| `POST /hold {"seat_id":"A12"}` | hold a seat for 2 minutes (must be admitted) |
-| `POST /confirm {"seat_id":"A12"}` | "pay": turns your hold into a booking |
-| `POST /release {"seat_id":"A12"}` | give the hold back early |
-
-Identify yourself with an `X-User-Id: <anything>` header (accounts are out of scope).
-
-## The proof: 1,000 users, 500 seats
-
-`SEATRUSH_MODE` switches between the three build stages from the design doc. The load
-test starts the server in a mode, unleashes 1,000 users, then asks PostgreSQL what happened.
-
-```bash
-scripts/run_loadtest.sh naive    # Week 1: watch it break  -> double-booked seats
-scripts/run_loadtest.sh atomic   # Week 2: Redis holds     -> exactly 500, zero duplicates
-scripts/run_loadtest.sh full     # Week 3: + rate limit + queue (+ fairness check)
-```
-
-Typical results on a laptop-class machine:
-
-| mode | bookings | distinct seats | double-booked |
+| mode | seats booked | distinct seats | double-booked |
 |---|---|---|---|
-| naive  | 475 | 461 | **12** ✗ |
-| atomic | 500 | 500 | 0 ✓ |
-| full   | 500 | 500 | 0 ✓ (and admission order = arrival order) |
+| naive  | 236 | 224 | **12** ✗ |
+| atomic | 243 | 243 | 0 ✓ |
+| full   | 243 | 243 | 0 ✓ (and admission order = arrival order) |
 
 ## Tests
 
 ```bash
-.venv/bin/pytest        # needs PostgreSQL + Redis running; uses its own DB (seatrush_test) and Redis DB 15
+.venv/bin/pytest     # needs PostgreSQL + Redis; uses its own DB (seatrush_test) and Redis DB 15
 ```
+32 tests: sign-up/OTP/password/login rules and lockouts, seat-selection rules, all-or-nothing group holds,
+expiry, ownership, racing users, the database catching a stale Redis hold, naive mode double-booking, queue order, rate limit.
 
-Covers: hold/confirm/expiry, ownership, one-hold-per-user, 200 simultaneous racers → one winner,
-a crowd that never oversells, the DB catching a stale Redis hold, naive mode really double-booking,
-queue order + batching, rate limit.
+## API (JSON)
+
+| Endpoint | |
+|---|---|
+| `POST /auth/signup` `/auth/verify-otp` `/auth/resend-otp` `/auth/set-password` | the 3-step sign-up |
+| `POST /auth/login` `/auth/logout`, `GET /auth/me` | session (HttpOnly cookie, or `Authorization: Bearer`) |
+| `GET /events`, `GET /hall` | catalogue and seat layout (public) |
+| `GET /shows/{show_id}/availability` | sold / held by others / held by me |
+| `POST /queue/join`, `GET /queue/status` | waiting room |
+| `POST /hold {show_id, seat_ids}` | hold 1-10 adjacent seats for 2 minutes (all-or-nothing) |
+| `POST /confirm`, `POST /release` | pay for / give back the held seats |
+| `GET /hold/current`, `GET /bookings/mine` | resume a payment / order history |
 
 ## Configuration (env vars)
 
 `SEATRUSH_MODE` (naive|atomic|full, default full) · `HOLD_TTL_SECONDS` (120) · `RATE_LIMIT_PER_SECOND` (5) ·
-`ADMIT_BATCH` (100) · `ADMIT_INTERVAL_SECONDS` (1) · `SEATRUSH_ROWS`/`SEATRUSH_SEATS_PER_ROW` (20×25=500) ·
-`DATABASE_URL` · `REDIS_URL` · `SEATRUSH_ADMIN=1` (enables `/admin/*`, used by the load test).
+`ADMIT_BATCH` (100) · `ADMIT_INTERVAL_SECONDS` (1) · `DATABASE_URL` · `REDIS_URL` ·
+`SEATRUSH_SECRET` · `SMTP_HOST/PORT/USER/PASSWORD/FROM` · `SEATRUSH_COOKIE_SECURE=1` (behind HTTPS) ·
+`SEATRUSH_ADMIN=1` (enables `/admin/*`, used by the load test and tests - never in production).
 
 See [docs/DESIGN.md](docs/DESIGN.md) for why each component exists and the trade-offs.
