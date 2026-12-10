@@ -1,0 +1,3 @@
+-r requirements.txt
+pytest>=8
+asgi-lifespan>=2.1

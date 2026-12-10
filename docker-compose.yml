@@ -1,0 +1,9 @@
+# Alternative to scripts/services.sh:  docker compose up -d
+services:
+  postgres:
+    image: postgres:16
+    environment: { POSTGRES_USER: seatrush, POSTGRES_PASSWORD: seatrush, POSTGRES_DB: seatrush }
+    ports: ["5432:5432"]
+  redis:
+    image: redis:7
+    ports: ["6379:6379"]
