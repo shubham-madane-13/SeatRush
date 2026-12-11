@@ -55,6 +55,18 @@ Login uses the same generic error for "no such email" and "wrong password" and d
 sent as an **HttpOnly, SameSite=Lax cookie** (scripts may use `Authorization: Bearer`). The rate limiter and the
 waiting room are keyed by *session*, not a client-supplied header, so identity can't be spoofed.
 
+### Email OTP service (sign-up, login by code, password reset)
+
+All three flows share one engine (`Auth._issue_otp` / `_consume_otp`), so the protections are identical:
+a code is a CSPRNG 6-digit number, stored as an HMAC keyed by `SEATRUSH_SECRET` (a Redis leak doesn't reveal
+codes), valid 10 minutes, consumed atomically (`DEL` returns 1 for exactly one of two simultaneous requests),
+dead after 5 wrong tries, and **scoped by purpose** (`otp:<purpose>:<email>`) so a login code can't reset a
+password. Sending is limited by a 30 s cooldown and by hourly caps per email and per IP, so the form can't be used
+to flood someone's inbox. For *login* and *reset*, unknown emails go through the same limits and return the same
+response (no mail is sent), so the endpoints can't be used to discover who has an account. A successful password
+reset revokes every session of that user (`usersessions:<id>` index); a successful login-by-code also clears a
+password lockout, since it proves control of the inbox.
+
 Trade-offs: sign-up reveals whether an email is already registered (needed for a helpful message; a
 production system might email instead). There is no password reset or "log out everywhere" yet. The OTP is
 emailed in plaintext over whatever SMTP you configure - use TLS (the mailer does STARTTLS/SSL).

@@ -1,6 +1,31 @@
 """All tunables in one place, read from environment variables."""
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+
+def _load_dotenv() -> None:
+    """Read KEY=VALUE lines from <project>/.env into the environment.
+
+    Real environment variables always win, so a value you set in the shell (or in
+    a test) is never overwritten. This lets you keep SMTP settings in one private
+    file instead of re-typing them in every terminal.
+    """
+    path = Path(__file__).resolve().parent.parent / ".env"
+    if not path.is_file():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key.strip().removeprefix("export "), value)
+
+
+_load_dotenv()
 
 
 # Each setting is read when Settings() is *built* (not at import time), so
@@ -60,6 +85,12 @@ class Settings:
     smtp_user: str = _env("SMTP_USER", "")
     smtp_password: str = _env("SMTP_PASSWORD", "")
     smtp_from: str = _env("SMTP_FROM", "SeatRush <no-reply@seatrush.local>")
+    # starttls (port 587, the usual one) | ssl (port 465) | none (local test servers only)
+    smtp_security: str = _env("SMTP_SECURITY", "auto")
+
+    # --- abuse limits for emailing codes (so nobody can use us to spam an inbox)
+    otp_max_sends_per_hour: int = _int("OTP_MAX_SENDS_PER_HOUR", 5)          # per email address
+    otp_max_sends_per_ip_hour: int = _int("OTP_MAX_SENDS_PER_IP_HOUR", 20)   # per client IP
 
     @property
     def atomic_holds(self) -> bool:

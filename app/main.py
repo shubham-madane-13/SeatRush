@@ -152,14 +152,18 @@ def hall():
 
 
 # --------------------------------------------------------------------- auth
+def client_ip(request: Request) -> str | None:
+    return request.client.host if request.client else None
+
+
 @app.post("/auth/signup")
 async def signup(req: SignupReq, request: Request):
-    return await request.app.state.auth.start_signup(req.first_name, req.last_name, req.email)
+    return await request.app.state.auth.start_signup(req.first_name, req.last_name, req.email, client_ip(request))
 
 
 @app.post("/auth/resend-otp")
 async def resend_otp(req: EmailReq, request: Request):
-    return await request.app.state.auth.resend(req.email)
+    return await request.app.state.auth.resend(req.email, client_ip(request))
 
 
 @app.post("/auth/verify-otp")
@@ -172,6 +176,36 @@ async def set_password(req: SetPasswordReq, request: Request, response: Response
     out = await request.app.state.auth.set_password(req.token, req.password, req.confirm_password)
     _set_cookie(request, response, out["session"])
     return {"user": out["user"]}
+
+
+# --- log in with an emailed code (no password needed)
+# Both "request" endpoints answer the same whether or not the email has an account.
+@app.post("/auth/login-code/request")
+async def login_code_request(req: EmailReq, request: Request):
+    return await request.app.state.auth.request_login_code(req.email, client_ip(request))
+
+
+@app.post("/auth/login-code/verify")
+async def login_code_verify(req: OtpReq, request: Request, response: Response):
+    out = await request.app.state.auth.verify_login_code(req.email, req.otp)
+    _set_cookie(request, response, out["session"])
+    return {"user": out["user"]}
+
+
+# --- forgot password
+@app.post("/auth/forgot-password")
+async def forgot_password(req: EmailReq, request: Request):
+    return await request.app.state.auth.request_reset(req.email, client_ip(request))
+
+
+@app.post("/auth/reset/verify")
+async def reset_verify(req: OtpReq, request: Request):
+    return await request.app.state.auth.verify_reset(req.email, req.otp)
+
+
+@app.post("/auth/reset-password")
+async def reset_password(req: SetPasswordReq, request: Request):
+    return await request.app.state.auth.reset_password(req.token, req.password, req.confirm_password)
 
 
 @app.post("/auth/login")

@@ -1,9 +1,13 @@
-"""Accounts: sign-up with an emailed OTP, then choosing a password; log in; sessions.
+"""Accounts and email one-time codes (OTP).
 
-Sign-up is three steps, each guarded by something Redis remembers briefly:
-  1. /auth/signup        name + email  -> emails a random 6-digit OTP   (signup:<email>)
-  2. /auth/verify-otp    OTP           -> one-time "set password" token (setpw:<token>)
-  3. /auth/set-password  token + password twice -> account is created, user is logged in
+One OTP engine serves three flows; each is a few short steps guarded by Redis records:
+
+  sign up         /auth/signup -> /auth/verify-otp -> /auth/set-password        (creates the account)
+  login by code   /auth/login-code/request -> /auth/login-code/verify           (passwordless login)
+  forgot password /auth/forgot-password -> /auth/reset/verify -> /auth/reset-password
+
+Every code: 6 random digits, emailed, stored only as an HMAC, valid 10 minutes, usable once,
+5 wrong tries then dead, 30 s between sends, and capped per email and per IP per hour.
 """
 import asyncio
 import hashlib
@@ -94,75 +98,111 @@ async def verify_password(password: str, stored: str) -> bool:
 
 
 # ----------------------------------------------------------------- service
+OTP_LABELS = ("signup", "login", "reset")
+
+
 class Auth:
     def __init__(self, pool: asyncpg.Pool, r: aioredis.Redis, s: Settings):
         self.pool, self.r, self.s = pool, r, s
 
-    # step 1 ------------------------------------------------------------
-    async def start_signup(self, first: str, last: str, email: str) -> dict:
-        first, last, email = clean_name(first, "first name"), clean_name(last, "last name"), normalize_email(email)
-        if await self.pool.fetchval("SELECT 1 FROM users WHERE lower(email)=$1", email):
-            raise AuthError(409, "this email is already registered - please log in")
-        await self._send(email, first, last)
-        return {"email": email, "resend_in": self.s.otp_resend_cooldown_seconds}
+    # ------------------------------------------------------- the OTP engine
+    async def _issue_otp(self, purpose: str, email: str, name: str, payload: dict | None, ip: str | None) -> dict:
+        """Rate-limit, then (if `payload` is not None) generate, store and email a code.
 
-    async def resend(self, email: str) -> dict:
-        email = normalize_email(email)
-        raw = await self.r.hget(f"signup:{email}", "first")
-        if raw is None:
-            raise AuthError(400, "your sign-up expired - please start again")
-        last = await self.r.hget(f"signup:{email}", "last")
-        await self._send(email, raw, last)
-        return {"email": email, "resend_in": self.s.otp_resend_cooldown_seconds}
-
-    async def _send(self, email: str, first: str, last: str) -> None:
-        cooldown = f"signup-cooldown:{email}"
-        if self.s.otp_resend_cooldown_seconds > 0 and not await self.r.set(
-                cooldown, "1", nx=True, ex=self.s.otp_resend_cooldown_seconds):
+        payload=None means "this address has no account": we still apply every limit and return the
+        same answer, so the response never reveals whether an email is registered.
+        """
+        s = self.s
+        cooldown = f"otp-cool:{purpose}:{email}"
+        if s.otp_resend_cooldown_seconds > 0 and not await self.r.set(
+                cooldown, "1", nx=True, ex=s.otp_resend_cooldown_seconds):
             wait = max(await self.r.ttl(cooldown), 1)
             raise AuthError(429, f"please wait {wait}s before asking for another code")
-        otp = new_otp()
-        key = f"signup:{email}"
-        async with self.r.pipeline(transaction=True) as p:  # a new code resets the attempt counter
+        for key, cap in ((f"otp-sends:{email}", s.otp_max_sends_per_hour),
+                         (f"otp-sends-ip:{ip}", s.otp_max_sends_per_ip_hour) if ip else (None, 0)):
+            if key is None:
+                continue
+            async with self.r.pipeline(transaction=True) as p:
+                p.set(key, 0, ex=3600, nx=True)  # the hour starts at the first send
+                p.incr(key)
+                _, count = await p.execute()
+            if count > cap:
+                raise AuthError(429, "too many codes requested - please try again later")
+        result = {"email": email, "resend_in": s.otp_resend_cooldown_seconds}
+        if payload is None:
+            return result
+        otp, key = new_otp(), f"otp:{purpose}:{email}"
+        async with self.r.pipeline(transaction=True) as p:  # a new code replaces the old one and resets attempts
             p.delete(key)
-            p.hset(key, mapping={"first": first, "last": last, "otp": otp_digest(self.s, email, otp), "attempts": 0})
-            p.expire(key, self.s.otp_ttl_seconds)
+            p.hset(key, mapping={"otp": otp_digest(s, email, otp), "attempts": 0, "payload": json.dumps(payload)})
+            p.expire(key, s.otp_ttl_seconds)
             await p.execute()
         try:
-            await mailer.send_otp(self.s, email, first, otp)
+            await mailer.send_otp(s, email, name, otp, purpose)
         except Exception as e:  # SMTP down, bad credentials, ...
-            mailer.log.error("could not send OTP email: %r", e)
+            mailer.log.error("could not send %s OTP email: %r", purpose, e)
             await self.r.delete(key, cooldown)
             raise AuthError(502, "we could not send the email - please try again in a moment")
+        return result
 
-    # step 2 ------------------------------------------------------------
-    async def verify_otp(self, email: str, otp: str) -> dict:
-        email = normalize_email(email)
-        key = f"signup:{email}"
+    async def _consume_otp(self, purpose: str, email: str, otp: str) -> dict:
+        """Check a code. Returns the payload stored when it was issued; the code is then used up."""
+        key = f"otp:{purpose}:{email}"
         rec = await self.r.hgetall(key)
         if not rec:
-            raise AuthError(400, "that code has expired - request a new one")
+            raise AuthError(400, "that code is invalid or has expired - request a new one")
         attempts = await self.r.hincrby(key, "attempts", 1)
         if attempts > self.s.otp_max_attempts:
             await self.r.delete(key)
             raise AuthError(429, "too many wrong attempts - request a new code")
-        if not re.fullmatch(r"\d{6}", (otp or "").strip()) or not hmac.compare_digest(
-                rec["otp"], otp_digest(self.s, email, otp.strip())):
+        otp = (otp or "").strip()
+        if not re.fullmatch(r"\d{6}", otp) or not hmac.compare_digest(rec["otp"], otp_digest(self.s, email, otp)):
             left = self.s.otp_max_attempts - attempts
             raise AuthError(400, f"incorrect code ({left} attempt{'s' if left != 1 else ''} left)")
-        await self.r.delete(key)  # a code works once
-        token = secrets.token_urlsafe(32)
-        await self.r.set(f"setpw:{token}", json.dumps({"email": email, "first": rec["first"], "last": rec["last"]}),
-                         ex=self.s.setpw_ttl_seconds)
-        return {"token": token}
+        if not await self.r.delete(key):  # two requests with the right code at once: only one wins
+            raise AuthError(400, "that code is invalid or has expired - request a new one")
+        return json.loads(rec["payload"])
 
-    # step 3 ------------------------------------------------------------
+    async def _one_time_token(self, kind: str, data: dict) -> str:
+        token = secrets.token_urlsafe(32)
+        await self.r.set(f"setpw:{token}", json.dumps({**data, "kind": kind}), ex=self.s.setpw_ttl_seconds)
+        return token
+
+    async def _user_by_email(self, email: str):
+        return await self.pool.fetchrow(
+            "SELECT id, email, first_name, last_name FROM users WHERE lower(email)=$1", email)
+
+    @staticmethod
+    def _public(row) -> dict:
+        return {"id": str(row["id"]), "email": row["email"], "first_name": row["first_name"],
+                "last_name": row["last_name"]}
+
+    # ============================================================ sign up
+    async def start_signup(self, first: str, last: str, email: str, ip: str | None = None) -> dict:
+        first, last, email = clean_name(first, "first name"), clean_name(last, "last name"), normalize_email(email)
+        if await self.pool.fetchval("SELECT 1 FROM users WHERE lower(email)=$1", email):
+            raise AuthError(409, "this email is already registered - please log in")
+        return await self._issue_otp("signup", email, first, {"first": first, "last": last}, ip)
+
+    async def resend(self, email: str, ip: str | None = None) -> dict:
+        email = normalize_email(email)
+        raw = await self.r.hget(f"otp:signup:{email}", "payload")
+        if raw is None:
+            raise AuthError(400, "your sign-up expired - please start again")
+        data = json.loads(raw)
+        return await self._issue_otp("signup", email, data["first"], data, ip)
+
+    async def verify_otp(self, email: str, otp: str) -> dict:
+        email = normalize_email(email)
+        data = await self._consume_otp("signup", email, otp)
+        return {"token": await self._one_time_token("signup", {"email": email, **data})}
+
     async def set_password(self, token: str, password: str, confirm: str) -> dict:
         check_password(password, confirm)
         raw = await self.r.get(f"setpw:{token}")
-        if raw is None:
+        data = json.loads(raw) if raw else None
+        if not data or data.get("kind") != "signup":
             raise AuthError(400, "this step expired - please sign up again")
-        data = json.loads(raw)
         pw_hash = await hash_password(password)
         # Consume the token only when we are about to create the account, so a
         # typo in the form doesn't force the user to redo the OTP.
@@ -177,12 +217,55 @@ class Auth:
         user = {"id": str(uid), "email": data["email"], "first_name": data["first"], "last_name": data["last"]}
         return {"user": user, "session": await self.new_session(user)}
 
-    # login -------------------------------------------------------------
+    # ====================================================== login by code
+    async def request_login_code(self, email: str, ip: str | None = None) -> dict:
+        email = normalize_email(email)
+        row = await self._user_by_email(email)
+        payload = {"uid": row["id"]} if row else None
+        return await self._issue_otp("login", email, row["first_name"] if row else "", payload, ip)
+
+    async def verify_login_code(self, email: str, otp: str) -> dict:
+        email = normalize_email(email)
+        data = await self._consume_otp("login", email, otp)
+        row = await self._user_by_email(email)
+        if not row or row["id"] != data["uid"]:
+            raise AuthError(400, "that code is invalid or has expired - request a new one")
+        await self.r.delete(f"loginfail:{email}")  # proving inbox ownership clears a password lockout
+        user = self._public(row)
+        return {"user": user, "session": await self.new_session(user)}
+
+    # ===================================================== forgot password
+    async def request_reset(self, email: str, ip: str | None = None) -> dict:
+        email = normalize_email(email)
+        row = await self._user_by_email(email)
+        payload = {"uid": row["id"]} if row else None
+        return await self._issue_otp("reset", email, row["first_name"] if row else "", payload, ip)
+
+    async def verify_reset(self, email: str, otp: str) -> dict:
+        email = normalize_email(email)
+        data = await self._consume_otp("reset", email, otp)
+        return {"token": await self._one_time_token("reset", {"email": email, "uid": data["uid"]})}
+
+    async def reset_password(self, token: str, password: str, confirm: str) -> dict:
+        check_password(password, confirm)
+        raw = await self.r.get(f"setpw:{token}")
+        data = json.loads(raw) if raw else None
+        if not data or data.get("kind") != "reset":
+            raise AuthError(400, "this step expired - please start again")
+        pw_hash = await hash_password(password)
+        if not await self.r.delete(f"setpw:{token}"):
+            raise AuthError(400, "this step expired - please start again")
+        await self.pool.execute("UPDATE users SET password_hash=$1 WHERE id=$2", pw_hash, data["uid"])
+        await self.r.delete(f"loginfail:{data['email']}")
+        await self.revoke_sessions(str(data["uid"]))  # a reset logs out every device
+        return {"ok": True}
+
+    # ============================================================== login
     async def login(self, email: str, password: str) -> dict:
         email = normalize_email(email)
         fails = f"loginfail:{email}"
         if int(await self.r.get(fails) or 0) >= self.s.login_max_failures:
-            raise AuthError(429, "too many failed attempts - try again in a few minutes")
+            raise AuthError(429, "too many failed attempts - try again in a few minutes, or log in with an emailed code")
         row = await self.pool.fetchrow(
             "SELECT id, email, first_name, last_name, password_hash FROM users WHERE lower(email)=$1", email)
         ok = await verify_password(password or "", row["password_hash"] if row else _DUMMY)
@@ -193,14 +276,18 @@ class Auth:
                 await p.execute()
             raise AuthError(401, "incorrect email or password")
         await self.r.delete(fails)
-        user = {"id": str(row["id"]), "email": row["email"], "first_name": row["first_name"],
-                "last_name": row["last_name"]}
+        user = self._public(row)
         return {"user": user, "session": await self.new_session(user)}
 
-    # sessions ----------------------------------------------------------
+    # ============================================================ sessions
     async def new_session(self, user: dict) -> str:
         token = secrets.token_urlsafe(32)
-        await self.r.set(f"session:{token}", json.dumps(user), ex=self.s.session_ttl_seconds)
+        index = f"usersessions:{user['id']}"
+        async with self.r.pipeline(transaction=True) as p:
+            p.set(f"session:{token}", json.dumps(user), ex=self.s.session_ttl_seconds)
+            p.sadd(index, token)
+            p.expire(index, self.s.session_ttl_seconds)
+            await p.execute()
         return token
 
     async def user_for(self, token: str | None) -> dict | None:
@@ -211,4 +298,14 @@ class Auth:
 
     async def logout(self, token: str | None) -> None:
         if token:
+            user = await self.user_for(token)
             await self.r.delete(f"session:{token}")
+            if user:
+                await self.r.srem(f"usersessions:{user['id']}", token)
+
+    async def revoke_sessions(self, user_id: str) -> None:
+        index = f"usersessions:{user_id}"
+        tokens = await self.r.smembers(index)
+        if tokens:
+            await self.r.delete(*(f"session:{t}" for t in tokens))
+        await self.r.delete(index)

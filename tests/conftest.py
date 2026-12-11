@@ -80,3 +80,31 @@ async def confirm(c, user, seats, show=SHOW):
 
 async def release(c, user, seats, show=SHOW):
     return await c.post("/release", json={"show_id": show, "seat_ids": seats}, headers=user)
+
+
+@pytest.fixture
+def smtp_server():
+    """A real SMTP server on localhost that records every message it is given."""
+    from aiosmtpd.controller import Controller
+
+    class Collect:
+        def __init__(self):
+            self.messages = []
+
+        async def handle_DATA(self, server, session, envelope):
+            import email
+            from email import policy
+            self.messages.append(email.message_from_bytes(envelope.content, policy=policy.default))
+            return "250 OK"
+
+    import socket
+    with socket.socket() as sock:  # ask the OS for a free port
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    handler = Collect()
+    ctrl = Controller(handler, hostname="127.0.0.1", port=port)
+    ctrl.start()
+    handler.env = {"SMTP_HOST": "127.0.0.1", "SMTP_PORT": port,
+                   "SMTP_SECURITY": "none", "SMTP_FROM": "SeatRush <noreply@seatrush.test>"}
+    yield handler
+    ctrl.stop()

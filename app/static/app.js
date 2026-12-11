@@ -54,12 +54,14 @@ async function route() {
   if (S.user === null) { const r = await api('GET', '/auth/me'); S.user = r.status === 200 ? r.data.user : false; }
   const path = location.hash.replace(/^#/, '') || '/';
   const [, page, a, b] = path.split('/');
-  const authPage = page === 'login' || page === 'signup';
+  const authPage = ['login', 'signup', 'forgot', 'login-code'].includes(page);
   if (!S.user && !authPage) return go('#/login');
   if (S.user && (authPage || !page)) return go('#/home');
   if (token !== renderToken) return;
   if (page === 'login') return viewLogin();
   if (page === 'signup') return viewSignup();
+  if (page === 'forgot') return viewForgot();
+  if (page === 'login-code') return viewLoginCode();
   if (page === 'home') return viewHome();
   if (page === 'bookings') return viewBookings();
   if (page === 'event') return viewEvent(a, b, token);
@@ -95,7 +97,9 @@ function viewLogin() {
   show(h('div', { class: 'authwrap' }, h('div', { class: 'authcard' },
     h('span', { class: 'brand', text: 'SeatRush' }),
     h('h1', { text: 'Welcome back' }), h('p', { class: 'sub', text: 'Log in to book your seats.' }), form,
-    h('div', { class: 'switch' }, 'New here? ', h('a', { href: '#/signup', text: 'Create an account' })))));
+    h('div', { class: 'switch' }, h('a', { href: '#/forgot', text: 'Forgot password?' }), '  ·  ',
+      h('a', { href: '#/login-code', text: 'Email me a login code' })),
+    h('div', { class: 'switch', style: 'margin-top:8px' }, 'New here? ', h('a', { href: '#/signup', text: 'Create an account' })))));
 }
 
 // ------------------------------------------------------------------- sign-up
@@ -131,36 +135,119 @@ function signupStep1() {
     h('label', { for: 'email', text: 'Email address' }), email, err, h('div', { style: 'height:8px' }), btn);
 }
 
-function signupStep2() {
+// One "we emailed you a code" form for every flow.
+//   o = { email, cooldown (ms timestamp), resend(): {status,data}, verify(otp): {status,data},
+//         onVerified(data), onBack(), verifyLabel }
+function otpForm(o) {
   const err = h('div', { class: 'err', role: 'alert' });
   const otp = h('input', { type: 'text', id: 'otp', class: 'otp', inputmode: 'numeric', maxlength: 6, autocomplete: 'one-time-code', placeholder: '••••••', required: true, autofocus: true });
   otp.addEventListener('input', () => { otp.value = otp.value.replace(/\D/g, '').slice(0, 6); });
-  const btn = h('button', { class: 'btn block', type: 'submit', text: 'Verify code' });
+  const btn = h('button', { class: 'btn block', type: 'submit', text: o.verifyLabel || 'Verify code' });
   const resend = h('button', { class: 'linkbtn', type: 'button' });
   const tick = () => {
-    const left = Math.max(0, Math.ceil((signup.cooldown - Date.now()) / 1000));
+    const left = Math.max(0, Math.ceil((o.cooldown - Date.now()) / 1000));
     resend.disabled = left > 0; resend.textContent = left > 0 ? `Resend code in ${left}s` : 'Resend code';
   };
   tick(); const timer = setInterval(tick, 500); cleanup = () => clearInterval(timer);
   resend.onclick = async () => {
     err.textContent = ''; err.className = 'err';
-    const { status, data } = await api('POST', '/auth/resend-otp', { email: signup.email });
-    if (status === 200) { signup.cooldown = Date.now() + data.resend_in * 1000; err.className = 'err ok'; err.textContent = 'A new code is on its way.'; tick(); }
+    const { status, data } = await o.resend();
+    if (status === 200) { o.cooldown = Date.now() + data.resend_in * 1000; err.className = 'err ok'; err.textContent = 'A new code is on its way.'; tick(); }
     else err.textContent = data.detail || 'could not resend';
   };
   return h('form', { onsubmit: async e => {
     e.preventDefault(); err.textContent = ''; err.className = 'err'; btn.disabled = true;
-    const { status, data } = await api('POST', '/auth/verify-otp', { email: signup.email, otp: otp.value });
+    const { status, data } = await o.verify(otp.value);
     btn.disabled = false;
     if (status !== 200) { err.textContent = data.detail || 'verification failed'; return; }
-    signup.token = data.token; signup.step = 3; redraw();
+    clearInterval(timer); o.onVerified(data);
   } },
     h('h1', { text: 'Check your email' }),
-    h('p', { class: 'sub' }, 'We sent a 6-digit code to ', h('b', { text: signup.email }), '.'),
+    h('p', { class: 'sub' }, 'We sent a 6-digit code to ', h('b', { text: o.email }), '.'),
     S.cfg.mail_mode === 'console' && h('p', { class: 'hint', text: 'Developer mode: no mail server is configured, so the code is printed in the server terminal window.' }),
     h('label', { for: 'otp', text: 'Verification code' }), otp, err, h('div', { style: 'height:8px' }), btn,
-    h('div', { class: 'switch' }, resend, ' · ',
-      h('button', { class: 'linkbtn', type: 'button', text: 'Change email', onclick: () => { signup.step = 1; redraw(); } })));
+    h('div', { class: 'switch' }, resend, ' · ', h('button', { class: 'linkbtn', type: 'button', text: 'Change email', onclick: o.onBack })));
+}
+
+function authCard(title, ...kids) {
+  show(h('div', { class: 'authwrap' }, h('div', { class: 'authcard' }, h('span', { class: 'brand', text: 'SeatRush' }), ...kids,
+    h('div', { class: 'switch' }, h('a', { href: '#/login', text: '← Back to log in' })))));
+}
+
+function emailForm({ title, sub, button, onSubmit }) {
+  const err = h('div', { class: 'err', role: 'alert' });
+  const email = h('input', { type: 'email', id: 'email', autocomplete: 'email', required: true, autofocus: true });
+  const btn = h('button', { class: 'btn block', type: 'submit', text: button });
+  return h('form', { onsubmit: async e => {
+    e.preventDefault(); err.textContent = ''; btn.disabled = true;
+    const { status, data } = await onSubmit(email.value);
+    btn.disabled = false;
+    if (status !== 200) err.textContent = data.detail || 'something went wrong';
+  } }, h('h1', { text: title }), h('p', { class: 'sub', text: sub }),
+    h('label', { for: 'email', text: 'Email address' }), email, err, h('div', { style: 'height:8px' }), btn);
+}
+
+function signupStep2() {
+  return otpForm({
+    email: signup.email, cooldown: signup.cooldown,
+    resend: async () => { const r = await api('POST', '/auth/resend-otp', { email: signup.email }); if (r.status === 200) signup.cooldown = Date.now() + r.data.resend_in * 1000; return r; },
+    verify: otp => api('POST', '/auth/verify-otp', { email: signup.email, otp }),
+    onVerified: data => { signup.token = data.token; signup.step = 3; redraw(); },
+    onBack: () => { signup.step = 1; redraw(); } });
+}
+
+// ------------------------------------------------------- log in with a code
+const loginCode = { step: 1, email: '', cooldown: 0 };
+function viewLoginCode() {
+  if (loginCode.step === 1) {
+    return authCard('', emailForm({ title: 'Log in with a code', sub: "We'll email you a 6-digit code - no password needed.", button: 'Email me a code',
+      onSubmit: async email => {
+        const r = await api('POST', '/auth/login-code/request', { email });
+        if (r.status === 200) { Object.assign(loginCode, { step: 2, email: r.data.email, cooldown: Date.now() + r.data.resend_in * 1000 }); viewLoginCode(); }
+        return r; } }));
+  }
+  authCard('', otpForm({
+    email: loginCode.email, cooldown: loginCode.cooldown, verifyLabel: 'Log in',
+    resend: async () => { const r = await api('POST', '/auth/login-code/request', { email: loginCode.email }); if (r.status === 200) loginCode.cooldown = Date.now() + r.data.resend_in * 1000; return r; },
+    verify: otp => api('POST', '/auth/login-code/verify', { email: loginCode.email, otp }),
+    onVerified: data => { S.user = data.user; Object.assign(loginCode, { step: 1, email: '' }); go('#/home'); },
+    onBack: () => { loginCode.step = 1; viewLoginCode(); } }));
+}
+
+// --------------------------------------------------------- forgot password
+const forgot = { step: 1, email: '', cooldown: 0, token: '' };
+function viewForgot() {
+  if (forgot.step === 1) {
+    return authCard('', emailForm({ title: 'Forgot your password?', sub: "Enter your email and we'll send a code to reset it.", button: 'Send reset code',
+      onSubmit: async email => {
+        const r = await api('POST', '/auth/forgot-password', { email });
+        if (r.status === 200) { Object.assign(forgot, { step: 2, email: r.data.email, cooldown: Date.now() + r.data.resend_in * 1000 }); viewForgot(); }
+        return r; } }));
+  }
+  if (forgot.step === 2) {
+    return authCard('', otpForm({
+      email: forgot.email, cooldown: forgot.cooldown,
+      resend: async () => { const r = await api('POST', '/auth/forgot-password', { email: forgot.email }); if (r.status === 200) forgot.cooldown = Date.now() + r.data.resend_in * 1000; return r; },
+      verify: otp => api('POST', '/auth/reset/verify', { email: forgot.email, otp }),
+      onVerified: data => { forgot.token = data.token; forgot.step = 3; viewForgot(); },
+      onBack: () => { forgot.step = 1; viewForgot(); } }));
+  }
+  const err = h('div', { class: 'err', role: 'alert' });
+  const pw = h('input', { type: 'password', id: 'pw', autocomplete: 'new-password', required: true, minlength: 8, autofocus: true });
+  const pw2 = h('input', { type: 'password', id: 'pw2', autocomplete: 'new-password', required: true, minlength: 8 });
+  const btn = h('button', { class: 'btn block', type: 'submit', text: 'Save new password' });
+  authCard('', h('form', { onsubmit: async e => {
+    e.preventDefault(); err.textContent = '';
+    if (pw.value !== pw2.value) { err.textContent = 'Passwords do not match.'; return; }
+    btn.disabled = true;
+    const { status, data } = await api('POST', '/auth/reset-password', { token: forgot.token, password: pw.value, confirm_password: pw2.value });
+    btn.disabled = false;
+    if (status === 200) { Object.assign(forgot, { step: 1, email: '', token: '' }); toast('Password changed. Please log in.'); go('#/login'); }
+    else { err.textContent = data.detail || 'could not reset password'; if (/expired/.test(err.textContent)) forgot.step = 1; }
+  } },
+    h('h1', { text: 'Choose a new password' }), h('p', { class: 'sub', text: 'You will be logged out on all devices.' }),
+    h('label', { for: 'pw', text: 'New password' }), pw, h('label', { for: 'pw2', text: 'Confirm new password' }), pw2,
+    h('p', { class: 'hint', text: 'At least 8 characters, with a letter and a number.' }), err, btn));
 }
 
 function signupStep3() {
